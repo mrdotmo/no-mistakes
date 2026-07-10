@@ -133,17 +133,6 @@ func (s *PRStep) buildPRContent(sctx *pipeline.StepContext, branch, baseSHA stri
 	commitLog, _ := git.Log(ctx, sctx.WorkDir, baseSHA, sctx.Run.HeadSHA)
 	diffStat, _ := git.Run(ctx, sctx.WorkDir, "diff", "--stat", baseSHA+".."+sctx.Run.HeadSHA)
 
-	// Build the deterministic sections from step rounds.
-	pipelineMD, riskLine, testingMD := s.buildPipelineSection(sctx)
-
-	// Build pipeline context for the agent prompt so it can reference findings in the summary.
-	pipelineContext := ""
-	if pipelineMD != "" {
-		pipelineContext = fmt.Sprintf(`
-Pipeline results (reference these naturally in the summary if relevant):
-%s`, pipelineMD)
-	}
-
 	prompt := fmt.Sprintf(`Draft a pull request title and body for the full branch delta.
 
 Context:
@@ -155,20 +144,20 @@ Context:
 Rules:
 - Cover the full branch delta, not just the latest commit.
 - Title: Start with a capital letter. Use past tense verb (e.g., "Added...", "Fixed...", "Updated...", "Refactored...", "Removed...", "Improved..."). Be specific but concise. NO conventional commit prefixes (no "feat:", "fix:", etc.). NO scope parentheses.
-- Body: Enumerate the commit messages in this branch as bullet points. Use the actual commit messages from the commit history below. Format as:
+- Body: Enumerate ONLY the commit messages in this branch as bullet points. Use the actual commit messages from the commit history below. Format as:
   ## Changes
 
   - Commit message 1
   - Commit message 2
   - etc.
-- Do not include Intent, Risk Assessment, Testing, or Pipeline sections - those are prepended/appended separately.
+- Do not include any other sections (Intent, Risk Assessment, Testing, Pipeline, Summary, etc.).
 - Do not invent tests or behavior.
 
 Commit history (use these for the body enumeration):
 %s
 
 Diff stat:
-%s%s%s%s`, branch, baseSHA, sctx.Run.HeadSHA, sctx.Repo.DefaultBranch, commitLog, diffStat, pipelineContext, userIntentPromptSection(sctx), executionContextPromptSection())
+%s%s`, branch, baseSHA, sctx.Run.HeadSHA, sctx.Repo.DefaultBranch, commitLog, diffStat, executionContextPromptSection())
 
 	prompt += prBodyBudgetPromptSection(bodyLimit)
 
@@ -180,7 +169,7 @@ Diff stat:
 	})
 	if err != nil {
 		slog.Warn("agent failed for PR content, using fallback", "error", err)
-		return fallbackPRContent(sctx, branch, commitLog, riskLine, testingMD, pipelineMD, bodyLimit), nil
+		return fallbackPRContent(branch, commitLog, bodyLimit), nil
 	}
 
 	var content prContent
@@ -192,17 +181,16 @@ Diff stat:
 			content.Body = stripGeneratedSections(content.Body)
 			if content.Title != "" && content.Body != "" {
 				content.Title = formatPRTitle(content.Title)
+				content.Body = buildPRBody(content.Body)
 				if bodyLimit > 0 {
-					content.Body = assemblePRBody(sctx, content.Body, riskLine, testingMD, pipelineMD, bodyLimit)
-				} else {
-					content.Body = buildPRBody(content.Body, riskLine, testingMD, pipelineMD, sctx)
+					content.Body = assemblePRBody(content.Body, bodyLimit)
 				}
 				return content, nil
 			}
 		}
 	}
 
-	return fallbackPRContent(sctx, branch, commitLog, riskLine, testingMD, pipelineMD, bodyLimit), nil
+	return fallbackPRContent(branch, commitLog, bodyLimit), nil
 }
 
 // buildPipelineSection queries step results and rounds from the DB and
@@ -249,37 +237,22 @@ func unwrapNestedPRBody(body string) string {
 // appendGeneratedSections appends deterministic sections after the agent's body
 // and applies the PR body length guard.
 // prBodyBudgetPromptSection tells the drafting agent about a host's PR-body
-// character cap so it keeps its "## What Changed" section short. The Intent,
-// Risk, Testing, and Pipeline sections are appended deterministically, so the
-// agent only controls a slice of the budget; this nudge keeps that slice small.
+// character cap so it keeps its "## Changes" section short.
 // Returns "" when the provider has no practical limit (bodyLimit <= 0).
 func prBodyBudgetPromptSection(bodyLimit int) string {
 	if bodyLimit <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("\n\n- This repository's host caps the entire PR description at %d characters. The Intent, Risk Assessment, and Pipeline sections are appended automatically; a Testing section is included when budget allows. Keep the \"## What Changed\" section to a few short bullet points.", bodyLimit)
+	return fmt.Sprintf("\n\n- This repository's host caps the entire PR description at %d characters. Keep the \"## Changes\" section to a few short bullet points enumerating the commits.", bodyLimit)
 }
 
-// assemblePRBody composes the final PR body from its sections and keeps it
-// within bodyLimit (0 = unlimited). When the full body overruns the cap it
-// first drops the Testing section - the only one that embeds artifact and log
-// file contents and is therefore effectively unbounded - so an Azure DevOps PR
-// sheds log dumps while keeping its Intent, What Changed, Risk, and Pipeline
-// narrative intact. ClampPRBody is the final backstop when even that core
-// overruns (e.g. an unusually long Intent).
-func assemblePRBody(sctx *pipeline.StepContext, whatChanged, riskLine, testingMD, pipelineMD string, bodyLimit int) string {
-	full := prependIntentSection(appendGeneratedSections(whatChanged, riskLine, testingMD, pipelineMD), sctx)
-	if bodyLimit <= 0 || scm.PRBodyLen(full) <= bodyLimit {
-		return full
+// assemblePRBody composes the final PR body.
+// The body now only contains an enumeration of commit titles.
+func assemblePRBody(whatChanged string, bodyLimit int) string {
+	if bodyLimit <= 0 || scm.PRBodyLen(whatChanged) <= bodyLimit {
+		return whatChanged
 	}
-	if testingMD != "" {
-		core := prependIntentSection(appendGeneratedSections(whatChanged, riskLine, "", pipelineMD), sctx)
-		if scm.PRBodyLen(core) <= bodyLimit {
-			return core
-		}
-		return scm.ClampPRBody(core, bodyLimit)
-	}
-	return scm.ClampPRBody(full, bodyLimit)
+	return scm.ClampPRBody(whatChanged, bodyLimit)
 }
 
 func appendGeneratedSections(body, riskLine, testingMD, pipelineMD string) string {
@@ -287,10 +260,8 @@ func appendGeneratedSections(body, riskLine, testingMD, pipelineMD string) strin
 	return appendGeneratedSectionsToCleanBody(body, riskLine, testingMD, pipelineMD)
 }
 
-func buildPRBody(body, riskLine, testingMD, pipelineMD string, sctx *pipeline.StepContext) string {
-	body = stripGeneratedSections(body)
-	body = prependIntentSection(body, sctx)
-	return appendGeneratedSectionsToCleanBody(body, riskLine, testingMD, pipelineMD)
+func buildPRBody(body string) string {
+	return stripGeneratedSections(body)
 }
 
 func appendGeneratedSectionsToCleanBody(body, riskLine, testingMD, pipelineMD string) string {
@@ -946,7 +917,7 @@ func prependIntentSection(body string, sctx *pipeline.StepContext) string {
 	return section + "\n\n" + body
 }
 
-func fallbackPRContent(sctx *pipeline.StepContext, branch, commitLog, riskLine, testingMD, pipelineMD string, bodyLimit int) prContent {
+func fallbackPRContent(branch, commitLog string, bodyLimit int) prContent {
 	// Extract commit messages from the commit log
 	commits := extractCommitMessages(commitLog)
 
@@ -961,10 +932,9 @@ func fallbackPRContent(sctx *pipeline.StepContext, branch, commitLog, riskLine, 
 	// Build body as enumeration of commits
 	body := buildPREnumerationBody(commits)
 
+	body = buildPRBody(body)
 	if bodyLimit > 0 {
-		body = assemblePRBody(sctx, body, riskLine, testingMD, pipelineMD, bodyLimit)
-	} else {
-		body = buildPRBody(body, riskLine, testingMD, pipelineMD, sctx)
+		body = assemblePRBody(body, bodyLimit)
 	}
 	return prContent{
 		Title: title,
