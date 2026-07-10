@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
-	"github.com/kunchenguid/no-mistakes/internal/conventional"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
@@ -27,8 +27,8 @@ type prContent struct {
 var prContentSchema = json.RawMessage(`{
 	"type": "object",
 	"properties": {
-		"title": {"type": "string", "description": "Conventional commit PR title, e.g. fix(scope): short description"},
-		"body": {"type": "string", "description": "GitHub-flavored markdown body starting with ## What Changed. Plain text, NOT JSON."}
+		"title": {"type": "string", "description": "PR title starting with a capital letter, using past tense verb (e.g., 'Added a new button', 'Fixed login error', 'Updated documentation')"},
+		"body": {"type": "string", "description": "GitHub-flavored markdown body. Plain text, NOT JSON."}
 	},
 	"required": ["title", "body"]
 }`)
@@ -133,18 +133,7 @@ func (s *PRStep) buildPRContent(sctx *pipeline.StepContext, branch, baseSHA stri
 	commitLog, _ := git.Log(ctx, sctx.WorkDir, baseSHA, sctx.Run.HeadSHA)
 	diffStat, _ := git.Run(ctx, sctx.WorkDir, "diff", "--stat", baseSHA+".."+sctx.Run.HeadSHA)
 
-	// Build the deterministic sections from step rounds.
-	pipelineMD, riskLine, testingMD := s.buildPipelineSection(sctx)
-
-	// Build pipeline context for the agent prompt so it can reference findings in the summary.
-	pipelineContext := ""
-	if pipelineMD != "" {
-		pipelineContext = fmt.Sprintf(`
-Pipeline results (reference these naturally in the summary if relevant):
-%s`, pipelineMD)
-	}
-
-	prompt := fmt.Sprintf(`Draft a pull request title and summary for the full branch delta.
+	prompt := fmt.Sprintf(`Draft a pull request title and body for the full branch delta.
 
 Context:
 - branch: %s
@@ -154,18 +143,21 @@ Context:
 
 Rules:
 - Cover the full branch delta, not just the latest commit.
-- Title must use conventional commit format: "type(scope): description" or "type: description". Valid types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert. Scope is optional. Do not capitalize the type. Do not use the raw branch name.
-%s
-- When including a scope, it MUST be a real package/module name that exists in the codebase (for example, a directory under internal/, cmd/, or the equivalent top-level grouping for this project), identified by inspecting the changed paths. Pick the primary module affected by the change, not a secondary or incidental one.
-- Keep the scope at a coarse level, not too granular: a codebase typically has fewer than 10 distinct scopes in use across its history. Prefer a broad module name (e.g. "daemon", "pipeline", "cli") over a narrow file or sub-feature name. If you cannot confidently identify a real primary module, omit the scope and use "type: description".
-- Body: a "## What Changed" section in GitHub-flavored markdown. 1-3 concise bullet points describing the concrete changes in this branch (what code/behavior shifted), not the user's motivation. Do not include Intent, Risk Assessment, Testing, or Pipeline sections - those are prepended/appended separately. The body value must be plain markdown text, never a JSON object or serialized JSON string.
+- Title: Start with a capital letter. Use past tense verb (e.g., "Added...", "Fixed...", "Updated...", "Refactored...", "Removed...", "Improved..."). Be specific but concise. NO conventional commit prefixes (no "feat:", "fix:", etc.). NO scope parentheses.
+- Body: Enumerate ONLY the commit messages in this branch as bullet points. Use the actual commit messages from the commit history below. Format as:
+  ## Changes
+
+  - Commit message 1
+  - Commit message 2
+  - etc.
+- Do not include any other sections (Intent, Risk Assessment, Testing, Pipeline, Summary, etc.).
 - Do not invent tests or behavior.
 
-Commit history:
+Commit history (use these for the body enumeration):
 %s
 
 Diff stat:
-%s%s%s%s`, branch, baseSHA, sctx.Run.HeadSHA, sctx.Repo.DefaultBranch, conventional.ReleaseTypeRule, commitLog, diffStat, pipelineContext, userIntentPromptSection(sctx), executionContextPromptSection())
+%s%s`, branch, baseSHA, sctx.Run.HeadSHA, sctx.Repo.DefaultBranch, commitLog, diffStat, executionContextPromptSection())
 
 	prompt += prBodyBudgetPromptSection(bodyLimit)
 
@@ -177,7 +169,7 @@ Diff stat:
 	})
 	if err != nil {
 		slog.Warn("agent failed for PR content, using fallback", "error", err)
-		return fallbackPRContent(sctx, branch, commitLog, riskLine, testingMD, pipelineMD, bodyLimit), nil
+		return fallbackPRContent(branch, commitLog, bodyLimit), nil
 	}
 
 	var content prContent
@@ -188,22 +180,17 @@ Diff stat:
 			content.Body = unwrapNestedPRBody(content.Body)
 			content.Body = stripGeneratedSections(content.Body)
 			if content.Title != "" && content.Body != "" {
-				originalTitle := content.Title
-				content.Title = conventional.TightenTitle(content.Title)
-				if content.Title != originalTitle {
-					slog.Warn("tightened agent PR title type", "from", originalTitle, "to", content.Title)
-				}
+				content.Title = formatPRTitle(content.Title)
+				content.Body = buildPRBody(content.Body)
 				if bodyLimit > 0 {
-					content.Body = assemblePRBody(sctx, content.Body, riskLine, testingMD, pipelineMD, bodyLimit)
-				} else {
-					content.Body = buildPRBody(content.Body, riskLine, testingMD, pipelineMD, sctx)
+					content.Body = assemblePRBody(content.Body, bodyLimit)
 				}
 				return content, nil
 			}
 		}
 	}
 
-	return fallbackPRContent(sctx, branch, commitLog, riskLine, testingMD, pipelineMD, bodyLimit), nil
+	return fallbackPRContent(branch, commitLog, bodyLimit), nil
 }
 
 // buildPipelineSection queries step results and rounds from the DB and
@@ -250,37 +237,22 @@ func unwrapNestedPRBody(body string) string {
 // appendGeneratedSections appends deterministic sections after the agent's body
 // and applies the PR body length guard.
 // prBodyBudgetPromptSection tells the drafting agent about a host's PR-body
-// character cap so it keeps its "## What Changed" section short. The Intent,
-// Risk, Testing, and Pipeline sections are appended deterministically, so the
-// agent only controls a slice of the budget; this nudge keeps that slice small.
+// character cap so it keeps its "## Changes" section short.
 // Returns "" when the provider has no practical limit (bodyLimit <= 0).
 func prBodyBudgetPromptSection(bodyLimit int) string {
 	if bodyLimit <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("\n\n- This repository's host caps the entire PR description at %d characters. The Intent, Risk Assessment, and Pipeline sections are appended automatically; a Testing section is included when budget allows. Keep the \"## What Changed\" section to a few short bullet points.", bodyLimit)
+	return fmt.Sprintf("\n\n- This repository's host caps the entire PR description at %d characters. Keep the \"## Changes\" section to a few short bullet points enumerating the commits.", bodyLimit)
 }
 
-// assemblePRBody composes the final PR body from its sections and keeps it
-// within bodyLimit (0 = unlimited). When the full body overruns the cap it
-// first drops the Testing section - the only one that embeds artifact and log
-// file contents and is therefore effectively unbounded - so an Azure DevOps PR
-// sheds log dumps while keeping its Intent, What Changed, Risk, and Pipeline
-// narrative intact. ClampPRBody is the final backstop when even that core
-// overruns (e.g. an unusually long Intent).
-func assemblePRBody(sctx *pipeline.StepContext, whatChanged, riskLine, testingMD, pipelineMD string, bodyLimit int) string {
-	full := prependIntentSection(appendGeneratedSections(whatChanged, riskLine, testingMD, pipelineMD), sctx)
-	if bodyLimit <= 0 || scm.PRBodyLen(full) <= bodyLimit {
-		return full
+// assemblePRBody composes the final PR body.
+// The body now only contains an enumeration of commit titles.
+func assemblePRBody(whatChanged string, bodyLimit int) string {
+	if bodyLimit <= 0 || scm.PRBodyLen(whatChanged) <= bodyLimit {
+		return whatChanged
 	}
-	if testingMD != "" {
-		core := prependIntentSection(appendGeneratedSections(whatChanged, riskLine, "", pipelineMD), sctx)
-		if scm.PRBodyLen(core) <= bodyLimit {
-			return core
-		}
-		return scm.ClampPRBody(core, bodyLimit)
-	}
-	return scm.ClampPRBody(full, bodyLimit)
+	return scm.ClampPRBody(whatChanged, bodyLimit)
 }
 
 func appendGeneratedSections(body, riskLine, testingMD, pipelineMD string) string {
@@ -288,10 +260,8 @@ func appendGeneratedSections(body, riskLine, testingMD, pipelineMD string) strin
 	return appendGeneratedSectionsToCleanBody(body, riskLine, testingMD, pipelineMD)
 }
 
-func buildPRBody(body, riskLine, testingMD, pipelineMD string, sctx *pipeline.StepContext) string {
-	body = stripGeneratedSections(body)
-	body = prependIntentSection(body, sctx)
-	return appendGeneratedSectionsToCleanBody(body, riskLine, testingMD, pipelineMD)
+func buildPRBody(body string) string {
+	return stripGeneratedSections(body)
 }
 
 func appendGeneratedSectionsToCleanBody(body, riskLine, testingMD, pipelineMD string) string {
@@ -947,37 +917,108 @@ func prependIntentSection(body string, sctx *pipeline.StepContext) string {
 	return section + "\n\n" + body
 }
 
-func fallbackPRContent(sctx *pipeline.StepContext, branch, commitLog, riskLine, testingMD, pipelineMD string, bodyLimit int) prContent {
-	title := ""
-	for _, line := range strings.Split(commitLog, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if idx := strings.IndexByte(line, ' '); idx >= 0 && idx+1 < len(line) {
-			title = strings.TrimSpace(line[idx+1:])
-		}
-		break
+func fallbackPRContent(branch, commitLog string, bodyLimit int) prContent {
+	// Extract commit messages from the commit log
+	commits := extractCommitMessages(commitLog)
+
+	// Use first commit as title, or branch name, or fallback
+	title := "Updated pull request"
+	if len(commits) > 0 {
+		title = formatPRTitle(commits[0])
+	} else if strings.TrimSpace(branch) != "" {
+		title = capitalizeFirst(strings.TrimPrefix(branch, "refs/heads/"))
 	}
-	if title == "" {
-		title = strings.TrimSpace(branch)
-	}
-	if title == "" {
-		title = "chore: update pull request"
-	} else {
-		title = conventional.TightenTitle(title)
-	}
-	body := fmt.Sprintf("## What Changed\n\n%s", strings.TrimSpace(commitLog))
-	if body == "## What Changed\n\n" {
-		body = fmt.Sprintf("## What Changed\n\n- %s", title)
-	}
+
+	// Build body as enumeration of commits
+	body := buildPREnumerationBody(commits)
+
+	body = buildPRBody(body)
 	if bodyLimit > 0 {
-		body = assemblePRBody(sctx, body, riskLine, testingMD, pipelineMD, bodyLimit)
-	} else {
-		body = buildPRBody(body, riskLine, testingMD, pipelineMD, sctx)
+		body = assemblePRBody(body, bodyLimit)
 	}
 	return prContent{
 		Title: title,
 		Body:  body,
 	}
+}
+
+// extractCommitMessages extracts the commit messages from git log output
+func extractCommitMessages(commitLog string) []string {
+	var messages []string
+	for _, line := range strings.Split(commitLog, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// Parse git log --oneline format: "abc123 message" or just "message"
+		parts := strings.SplitN(line, " ", 2)
+		if len(parts) == 2 && len(parts[0]) >= 6 {
+			// Likely a "hash message" line - take the message part
+			messages = append(messages, parts[1])
+		} else if len(parts) == 1 {
+			// Just a commit message (no hash)
+			messages = append(messages, line)
+		}
+	}
+	return messages
+}
+
+// buildPREnumerationBody creates a PR body that enumerates commit messages
+func buildPREnumerationBody(commits []string) string {
+	if len(commits) == 0 {
+		return "## Changes\n\n- (no commits)"
+	}
+	var b strings.Builder
+	b.WriteString("## Changes\n\n")
+	for _, msg := range commits {
+		b.WriteString("- ")
+		b.WriteString(msg)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// formatPRTitle removes conventional commit prefixes and ensures the title
+// starts with a capital letter.
+func formatPRTitle(title string) string {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return ""
+	}
+
+	// Remove conventional commit prefix if present (e.g., "feat:", "fix(scope):", etc.)
+	// Pattern: type(scope): or type:
+	if idx := strings.Index(title, ":"); idx > 0 {
+		prefix := title[:idx]
+		// Check if prefix looks like a conventional commit type (lowercase letters, possibly with scope)
+		if isConventionalPrefix(prefix) {
+			title = strings.TrimSpace(title[idx+1:])
+		}
+	}
+
+	// Capitalize first letter
+	return capitalizeFirst(title)
+}
+
+// isConventionalPrefix checks if a string looks like a conventional commit prefix
+func isConventionalPrefix(prefix string) bool {
+	// Match patterns like "feat", "fix", "feat(scope)", "fix(scope)", etc.
+	// All valid conventional commit types are lowercase
+	validTypes := []string{"feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"}
+	for _, t := range validTypes {
+		if prefix == t || strings.HasPrefix(prefix, t+"(") {
+			return true
+		}
+	}
+	return false
+}
+
+// capitalizeFirst capitalizes the first letter of a string
+func capitalizeFirst(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return s
+	}
+	runes := []rune(s)
+	return string(unicode.ToUpper(runes[0])) + string(runes[1:])
 }

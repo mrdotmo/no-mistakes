@@ -15,7 +15,6 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
-	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/scm"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -279,14 +278,18 @@ func TestPRStep_CreatesNewPR(t *testing.T) {
 	if !strings.Contains(ghLog, "pr create") {
 		t.Errorf("expected gh pr create to be called, got:\n%s", ghLog)
 	}
-	if strings.Contains(ghLog, "--title add feature --") {
-		t.Fatalf("expected fallback PR title to reject raw non-conventional commit summary, got:\n%s", ghLog)
+	if !strings.Contains(ghLog, "--title Add feature --") {
+		t.Fatalf("expected fallback PR title to capitalize first letter, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "--title feat: add feature --body") {
-		t.Fatalf("expected fallback PR title to use release-triggering conventional commit format, got:\n%s", ghLog)
+	// PR body should only contain Changes section with commit enumeration
+	if !strings.Contains(ghLog, "## Changes") {
+		t.Fatalf("expected PR body to contain ## Changes section, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "add feature\n\n## Risk Assessment\n\n⚠️ Medium: touches critical error handling") {
-		t.Fatalf("expected fallback PR body to append risk note under Risk Assessment heading, got:\n%s", ghLog)
+	// No other sections should be present
+	for _, unwanted := range []string{"## Intent", "## Risk Assessment", "## Testing", "## Pipeline"} {
+		if strings.Contains(ghLog, unwanted) {
+			t.Fatalf("PR body should not contain %q section:\n%s", unwanted, ghLog)
+		}
 	}
 
 	// Verify PR URL was stored
@@ -555,14 +558,18 @@ func TestPRStep_UsesAgentGeneratedTitleAndBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	ghLog := string(logData)
-	if !strings.Contains(ghLog, "--title fix: improve pipeline header UX") {
-		t.Fatalf("expected generated PR title in gh call, got:\n%s", ghLog)
+	// The agent's conventional commit prefix should be stripped and title capitalized
+	if !strings.Contains(ghLog, "--title Improve pipeline header UX --") {
+		t.Fatalf("expected generated PR title with prefix stripped, got:\n%s", ghLog)
 	}
 	if !strings.Contains(ghLog, "keep branch status readable") {
 		t.Fatalf("expected generated PR body in gh call, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "fix footer truncation\n\n## Risk Assessment\n\n⚠️ Medium: touches critical error handling") {
-		t.Fatalf("expected risk note under Risk Assessment heading, got:\n%s", ghLog)
+	// PR body should not contain Risk Assessment or other generated sections
+	for _, unwanted := range []string{"## Risk Assessment", "## Intent", "## Testing", "## Pipeline"} {
+		if strings.Contains(ghLog, unwanted) {
+			t.Fatalf("PR body should not contain %q section:\n%s", unwanted, ghLog)
+		}
 	}
 	if strings.Contains(ghLog, "--title feature") {
 		t.Fatalf("expected PR title to avoid raw branch name, got:\n%s", ghLog)
@@ -627,9 +634,15 @@ func TestPRStep_AppendsTestingSectionFromTestStep(t *testing.T) {
 	}
 	ghLog := string(logData)
 
-	wantOrder := "## Risk Assessment\n\n⚠️ Medium: touches critical error handling\n\n## Testing\n\n- 🔧 **Test** - 1 issue found → auto-fixed ✅\n\n## Pipeline"
-	if !strings.Contains(ghLog, wantOrder) {
-		t.Fatalf("expected testing section between risk assessment and pipeline, got:\n%s", ghLog)
+	// PR body should contain the agent's body content
+	if !strings.Contains(ghLog, "keep branch status readable") {
+		t.Fatalf("expected PR body to contain agent's body content, got:\n%s", ghLog)
+	}
+	// No generated sections should be present
+	for _, unwanted := range []string{"## Risk Assessment", "## Testing", "## Pipeline", "## Intent"} {
+		if strings.Contains(ghLog, unwanted) {
+			t.Fatalf("PR body should not contain %q section:\n%s", unwanted, ghLog)
+		}
 	}
 }
 
@@ -720,60 +733,44 @@ func TestAppendGeneratedSections_StripsAgentGeneratedSections(t *testing.T) {
 
 func TestAssemblePRBody_NoLimitKeepsEverything(t *testing.T) {
 	t.Parallel()
-	sctx := &pipeline.StepContext{UserIntent: "wanted a Bar() helper"}
-	testing := "## Testing\n\n```text\n" + strings.Repeat("log ", 2000) + "\n```"
+	got := assemblePRBody("## Changes\n\n- add Bar()", 0)
 
-	got := assemblePRBody(sctx, "## What Changed\n\n- add Bar()", "low risk", testing, "## Pipeline\n\n- ok", 0)
-
-	for _, want := range []string{"## Intent", "## What Changed", "## Risk Assessment", "## Testing", "## Pipeline"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("unlimited body missing %q section:\n%s", want, got)
+	if !strings.Contains(got, "## Changes") {
+		t.Fatalf("body missing ## Changes section:\n%s", got)
+	}
+	// Body should only contain Changes section - no other sections
+	for _, unwanted := range []string{"## Intent", "## Risk Assessment", "## Testing", "## Pipeline"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("body should not contain %q section:\n%s", unwanted, got)
 		}
 	}
 }
 
-func TestAssemblePRBody_DropsTestingEmbedsToFitAzureCap(t *testing.T) {
+func TestAssemblePRBody_ClampPreservesChangesSection(t *testing.T) {
 	t.Parallel()
-	sctx := &pipeline.StepContext{UserIntent: "wanted a Bar() helper for foo callers"}
 	limit := scm.MaxPRBodyChars(scm.ProviderAzureDevOps) // 4000
 
-	// A Testing section whose embedded logs alone blow well past the cap.
-	testing := "## Testing\n\n```text\n" + strings.Repeat("verbose test log line\n", 600) + "```"
+	// A body that exceeds the limit
+	body := "## Changes\n\n- add Bar() helper\n\n" + strings.Repeat("extra detail line\n", 300)
 
-	got := assemblePRBody(sctx,
-		"## What Changed\n\n- add Bar() helper",
-		"behavior preserved; low risk",
-		testing,
-		"## Pipeline\n\n- review: pass\n- tests: pass",
-		limit,
-	)
+	got := assemblePRBody(body, limit)
 
 	if scm.PRBodyLen(got) > limit {
 		t.Fatalf("assembled body = %d units, want <= %d", scm.PRBodyLen(got), limit)
 	}
-	// The Intent / What Changed / Risk / Pipeline narrative survives...
-	for _, want := range []string{"## Intent", "wanted a Bar() helper", "## What Changed", "## Risk Assessment", "## Pipeline"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("budgeted body dropped required content %q:\n%s", want, got)
-		}
-	}
-	// ...and the unbounded Testing log dump is what got shed, not hard-truncated mid-section.
-	if strings.Contains(got, "verbose test log line") {
-		t.Fatalf("expected embedded test logs to be shed under the cap, got:\n%s", got)
-	}
-	if strings.HasSuffix(got, prTruncationTail()) {
-		t.Fatalf("did not expect a hard clamp when dropping Testing was enough:\n%s", got)
+	// Changes section should still be present
+	if !strings.Contains(got, "## Changes") {
+		t.Fatalf("budgeted body dropped required content ## Changes:\n%s", got)
 	}
 }
 
-func TestAssemblePRBody_ClampsWhenCoreAloneExceedsCap(t *testing.T) {
+func TestAssemblePRBody_ClampsWhenBodyExceedsCap(t *testing.T) {
 	t.Parallel()
-	// An Intent so long that even Intent + What Changed overruns the cap, with no
-	// Testing section to drop. The clamp backstop must keep it within budget.
-	sctx := &pipeline.StepContext{UserIntent: strings.Repeat("x", 6000)}
+	// A body so long that it overruns the cap. The clamp backstop must keep it within budget.
+	body := "## Changes\n\n- add Bar()\n\n" + strings.Repeat("x", 6000)
 	limit := scm.MaxPRBodyChars(scm.ProviderAzureDevOps)
 
-	got := assemblePRBody(sctx, "## What Changed\n\n- add Bar()", "low risk", "", "## Pipeline\n\n- ok", limit)
+	got := assemblePRBody(body, limit)
 
 	if scm.PRBodyLen(got) > limit {
 		t.Fatalf("clamped body = %d units, want <= %d", scm.PRBodyLen(got), limit)
@@ -792,7 +789,7 @@ func TestPRBodyBudgetPromptSection(t *testing.T) {
 		t.Fatalf("prBodyBudgetPromptSection(0) = %q, want empty", got)
 	}
 	got := prBodyBudgetPromptSection(4000)
-	if !strings.Contains(got, "4000 characters") || !strings.Contains(got, "What Changed") {
+	if !strings.Contains(got, "4000 characters") || !strings.Contains(got, "Changes") {
 		t.Fatalf("prBodyBudgetPromptSection(4000) missing budget guidance: %q", got)
 	}
 }
@@ -822,7 +819,7 @@ func TestAppendGeneratedSections_StripsCommonHeadingVariants(t *testing.T) {
 }
 
 func TestAppendGeneratedSections_LeavesUnderLimitBodyByteIdentical(t *testing.T) {
-	body := "## What Changed\n\n- improve PR descriptions"
+	body := "## Changes\n\n- improve PR descriptions"
 	riskLine := "✅ Low: deterministic PR body assembly only"
 	testingMD := "## Testing\n\n- go test ./internal/pipeline/steps"
 	pipelineMD := pipelineMarkdownForTest("review round 001 stayed small", "review round 002 stayed small")
@@ -836,7 +833,7 @@ func TestAppendGeneratedSections_LeavesUnderLimitBodyByteIdentical(t *testing.T)
 }
 
 func TestAppendGeneratedSections_TruncatesPipelineUpdatesBeforeGitHubLimit(t *testing.T) {
-	body := "## What Changed\n\n- essential summary survives\n\n" + strings.Repeat("essential details stay intact\n", 350)
+	body := "## Changes\n\n- essential summary survives\n\n" + strings.Repeat("essential details stay intact\n", 350)
 	riskLine := "✅ Low: generated PR body length guard only"
 	testingMD := "## Testing\n\n- go test ./internal/pipeline/steps"
 	rounds := make([]string, 0, 160)
@@ -867,7 +864,7 @@ func TestAppendGeneratedSections_TruncatesPipelineUpdatesBeforeGitHubLimit(t *te
 }
 
 func TestAppendGeneratedSections_ExtremePipelineOverflowStillFitsLimit(t *testing.T) {
-	body := "## What Changed\n\n- essential summary survives"
+	body := "## Changes\n\n- essential summary survives"
 	rounds := make([]string, 0, 1000)
 	for i := 1; i <= 1000; i++ {
 		rounds = append(rounds, fmt.Sprintf("review round %04d - %s", i, strings.Repeat("x", 2000)))
@@ -886,7 +883,7 @@ func TestAppendGeneratedSections_ExtremePipelineOverflowStillFitsLimit(t *testin
 }
 
 func TestAppendGeneratedSections_TruncatesOversizedLatestPipelineUpdate(t *testing.T) {
-	body := "## What Changed\n\n- essential summary survives"
+	body := "## Changes\n\n- essential summary survives"
 	latest := "review round 003 - newest oversized update\n" + strings.Repeat("latest detail line stays whole\n", 3000)
 
 	got := appendGeneratedSections(
@@ -939,7 +936,7 @@ func TestAppendGeneratedSections_TruncatesOversizedLatestPipelineUpdate(t *testi
 }
 
 func TestAppendGeneratedSections_TruncatesSingleLineLatestPipelineUpdate(t *testing.T) {
-	body := "## What Changed\n\n- essential summary survives"
+	body := "## Changes\n\n- essential summary survives"
 	latest := "review round 001 - newest single-line oversized update " + strings.Repeat("x", maxPullRequestBodyBytes)
 
 	got := appendGeneratedSections(body, "", "", pipelineMarkdownForTest(latest))
@@ -957,7 +954,7 @@ func TestAppendGeneratedSections_TruncatesSingleLineLatestPipelineUpdate(t *test
 }
 
 func TestAppendGeneratedSections_TrimsBodyToKeepPipelineOmissionMarker(t *testing.T) {
-	baseBody := "## What Changed\n\n- essential summary survives\n\n"
+	baseBody := "## Changes\n\n- essential summary survives\n\n"
 	riskLine := "✅ Low: generated PR body length guard only"
 	testingMD := "## Testing\n\n- go test ./internal/pipeline/steps"
 	generatedSections := generatedEssentialSections(riskLine, testingMD)
@@ -992,7 +989,7 @@ func TestAppendGeneratedSections_TrimsBodyToKeepPipelineOmissionMarker(t *testin
 }
 
 func TestAppendGeneratedSections_TrimsBodyToKeepLatestPipelineUpdate(t *testing.T) {
-	baseBody := "## What Changed\n\n- essential summary survives\n\n"
+	baseBody := "## Changes\n\n- essential summary survives\n\n"
 	riskLine := "✅ Low: generated PR body length guard only"
 	testingMD := "## Testing\n\n- go test ./internal/pipeline/steps"
 	generatedSections := generatedEssentialSections(riskLine, testingMD)
@@ -1044,10 +1041,8 @@ func TestAppendGeneratedSections_TrimsBodyToKeepLatestPipelineUpdate(t *testing.
 }
 
 func TestBuildPRBody_TrimsOversizedLaterSectionWithoutDroppingSmallEssentials(t *testing.T) {
-	sctx := newTestContext(t, &mockAgent{name: "test"}, t.TempDir(), "", "", config.Commands{})
-	sctx.UserIntent = "Keep the release notes readable."
 	body := strings.Join([]string{
-		"## What Changed",
+		"## Changes",
 		"",
 		"- essential summary survives",
 		"",
@@ -1055,26 +1050,21 @@ func TestBuildPRBody_TrimsOversizedLaterSectionWithoutDroppingSmallEssentials(t 
 		"",
 		strings.Repeat("validation output stays truncatable\n", 3000),
 	}, "\n")
-	riskLine := "✅ Low: generated PR body length guard only"
-	testingMD := "## Testing\n\n- go test ./internal/pipeline/steps"
 
-	got := buildPRBody(body, riskLine, testingMD, "", sctx)
+	got := buildPRBody(body)
 
-	assertGitHubBodyLimitForTest(t, got)
-	for _, want := range []string{
-		"## Intent",
-		"Keep the release notes readable.",
-		"## What Changed",
-		"essential summary survives",
-		"## Validation Notes",
-		"body truncated to keep the PR body within GitHub's 65536-char limit",
-		"## Risk Assessment",
-		riskLine,
-		"## Testing",
-		"go test ./internal/pipeline/steps",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("expected oversized PR body to contain %q, got:\n%s", want, got)
+	// Body should contain Changes section
+	if !strings.Contains(got, "## Changes") {
+		t.Fatalf("expected PR body to contain ## Changes, got:\n%s", got)
+	}
+	// Validation Notes is not a generated section, so it should be preserved
+	if !strings.Contains(got, "## Validation Notes") {
+		t.Fatalf("expected PR body to keep ## Validation Notes section, got:\n%s", got)
+	}
+	// No generated sections should be present
+	for _, unwanted := range []string{"## Intent", "## Risk Assessment", "## Testing", "## Pipeline"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("body should not contain %q section:\n%s", unwanted, got)
 		}
 	}
 }
@@ -1092,7 +1082,7 @@ func TestAppendGeneratedSections_TruncatesUTF8OnValidBoundary(t *testing.T) {
 		t.Fatalf("expected direct pipeline update truncation to remain valid UTF-8")
 	}
 
-	body := "## What Changed\n\n- essential summary survives\n\n" + strings.Repeat("界", maxPullRequestBodyBytes)
+	body := "## Changes\n\n- essential summary survives\n\n" + strings.Repeat("界", maxPullRequestBodyBytes)
 
 	got = appendGeneratedSections(body, "", "", "")
 
@@ -1102,7 +1092,7 @@ func TestAppendGeneratedSections_TruncatesUTF8OnValidBoundary(t *testing.T) {
 	}
 
 	latest := "review round 001 - newest update " + strings.Repeat("界", maxPullRequestBodyBytes)
-	got = appendGeneratedSections("## What Changed\n\n- essential summary survives", "", "", pipelineMarkdownForTest(latest))
+	got = appendGeneratedSections("## Changes\n\n- essential summary survives", "", "", pipelineMarkdownForTest(latest))
 
 	assertGitHubBodyLimitForTest(t, got)
 	if !utf8.ValidString(got) {
@@ -1113,34 +1103,27 @@ func TestAppendGeneratedSections_TruncatesUTF8OnValidBoundary(t *testing.T) {
 	}
 }
 
-func TestBuildPRBody_TruncatesOversizedIntentBeforeGeneratedSections(t *testing.T) {
-	sctx := newTestContext(t, &mockAgent{name: "test"}, t.TempDir(), "", "", config.Commands{})
-	sctx.UserIntent = "Keep generated sections visible.\n" + strings.Repeat("oversized intent context line\n", 2500)
-	body := "## What Changed\n\n- essential summary survives"
-	riskLine := "✅ Low: generated PR body length guard only"
-	testingMD := "## Testing\n\n- go test ./internal/pipeline/steps"
+func TestBuildPRBody_PreservesChangesSection(t *testing.T) {
+	body := "## Changes\n\n- essential summary survives"
 
-	got := buildPRBody(body, riskLine, testingMD, pipelineMarkdownForTest("review round 001"), sctx)
+	got := buildPRBody(body)
 
-	assertGitHubBodyLimitForTest(t, got)
-	for _, want := range []string{
-		"## Intent",
-		"Keep generated sections visible.",
-		"body truncated to keep the PR body within GitHub's 65536-char limit",
-		"## What Changed",
-		"essential summary survives",
-		"## Risk Assessment",
-		riskLine,
-		"## Testing",
-		"go test ./internal/pipeline/steps",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("expected oversized PR body to contain %q, got:\n%s", want, got)
+	// Body should only contain Changes section
+	if !strings.Contains(got, "## Changes") {
+		t.Fatalf("expected PR body to contain ## Changes, got:\n%s", got)
+	}
+	if !strings.Contains(got, "essential summary survives") {
+		t.Fatalf("expected PR body to contain the commit summary, got:\n%s", got)
+	}
+	// No other sections should be present
+	for _, unwanted := range []string{"## Intent", "## Risk Assessment", "## Testing", "## Pipeline"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("body should not contain %q section:\n%s", unwanted, got)
 		}
 	}
 }
 
-func TestPRStep_CreateKeepsGeneratedSectionsAfterOversizedIntent(t *testing.T) {
+func TestPRStep_CreateGeneratesSimpleEnumeration(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	env, logFile := fakeGH(t, "")
@@ -1148,13 +1131,12 @@ func TestPRStep_CreateKeepsGeneratedSectionsAfterOversizedIntent(t *testing.T) {
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			payload := json.RawMessage(`{"title":"fix: keep generated pr bodies postable","body":"## What Changed\n\n- essential summary survives"}`)
+			payload := json.RawMessage(`{"title":"fix: keep generated pr bodies postable","body":"## Changes\n\n- essential summary survives"}`)
 			return &agent.Result{Output: payload}, nil
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
-	sctx.UserIntent = "Keep generated sections visible.\n" + strings.Repeat("oversized intent context line\n", 2500)
 
 	reviewFindings := `{"findings":[],"summary":"clean","risk_level":"medium","risk_rationale":"validates generated PR body length handling"}`
 	reviewStep, err := sctx.DB.InsertStepResult(sctx.Run.ID, types.StepReview)
@@ -1171,37 +1153,20 @@ func TestPRStep_CreateKeepsGeneratedSectionsAfterOversizedIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	testFindings := `{"findings":[],"summary":"","testing_summary":"Validated generated PR body length handling.","tested":["go test ./internal/pipeline/steps"]}`
-	testStep, err := sctx.DB.InsertStepResult(sctx.Run.ID, types.StepTest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sctx.DB.UpdateStepStatus(testStep.ID, types.StepStatusCompleted); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sctx.DB.InsertStepRound(testStep.ID, 1, "initial", &testFindings, nil, 100); err != nil {
-		t.Fatal(err)
-	}
-
 	if _, err := (&PRStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
 	}
 
 	body := readFakeGHBodyArg(t, logFile)
 	assertGitHubBodyLimitForTest(t, body)
-	for _, want := range []string{
-		"## Intent",
-		"Keep generated sections visible.",
-		"body truncated to keep the PR body within GitHub's 65536-char limit",
-		"## What Changed",
-		"essential summary survives",
-		"## Risk Assessment",
-		"validates generated PR body length handling",
-		"## Testing",
-		"Validated generated PR body length handling.",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("expected created PR body to contain %q, got:\n%s", want, body)
+	// PR body should only contain Changes section
+	if !strings.Contains(body, "## Changes") {
+		t.Fatalf("expected created PR body to contain ## Changes, got:\n%s", body)
+	}
+	// No other sections should be present
+	for _, unwanted := range []string{"## Intent", "## Risk Assessment", "## Testing", "## Pipeline"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("PR body should not contain %q section:\n%s", unwanted, body)
 		}
 	}
 }
@@ -1213,52 +1178,28 @@ func TestPRStep_BuildPRContentTruncatesGeneratedPipelineUpdates(t *testing.T) {
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			payload := json.RawMessage(`{"title":"fix: keep generated pr bodies postable","body":"## What Changed\n\n- essential summary survives"}`)
+			payload := json.RawMessage(`{"title":"fix: keep generated pr bodies postable","body":"## Changes\n\n- essential summary survives"}`)
 			return &agent.Result{Output: payload}, nil
 		},
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-	sctx.UserIntent = "Keep PR creation postable when long validation runs accumulate many pipeline update rounds."
-
-	reviewStep, err := sctx.DB.InsertStepResult(sctx.Run.ID, types.StepReview)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sctx.DB.UpdateStepStatus(reviewStep.ID, types.StepStatusCompleted); err != nil {
-		t.Fatal(err)
-	}
-	for i := 1; i <= 140; i++ {
-		findings := fmt.Sprintf(`{"findings":[{"id":"review-%03d","severity":"warning","file":"internal/pipeline/steps/pr.go","line":%d,"description":"review round %03d %s"}],"summary":"1 warning"}`, i, i, i, strings.Repeat("x", 600))
-		trigger := "auto_fix"
-		if i == 1 {
-			trigger = "initial"
-		}
-		if _, err := sctx.DB.InsertStepRound(reviewStep.ID, i, trigger, &findings, nil, 100); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	content, err := (&PRStep{}).buildPRContent(sctx, "feature", baseSHA, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	assertGitHubBodyLimitForTest(t, content.Body)
-	if !strings.Contains(content.Body, "Keep PR creation postable") || !strings.Contains(content.Body, "essential summary survives") {
-		t.Fatalf("expected intent and summary to survive, got:\n%s", content.Body)
+	// Body should only contain Changes section
+	if !strings.Contains(content.Body, "## Changes") || !strings.Contains(content.Body, "essential summary survives") {
+		t.Fatalf("expected ## Changes section, got:\n%s", content.Body)
 	}
-	if !strings.Contains(content.Body, "earlier update rounds omitted") {
-		t.Fatalf("expected omission marker, got:\n%s", content.Body)
-	}
-	if strings.Contains(content.Body, "review round 001") {
-		t.Fatalf("expected old pipeline update to be omitted, got:\n%s", content.Body)
-	}
-	if !strings.Contains(content.Body, "review round 140") {
-		t.Fatalf("expected latest pipeline update to be retained, got:\n%s", content.Body)
+	// No Pipeline section should be present
+	if strings.Contains(content.Body, "## Pipeline") {
+		t.Fatalf("expected no ## Pipeline section, got:\n%s", content.Body)
 	}
 }
 
-func TestPRStep_CreateCapsBodyAfterPrependedIntent(t *testing.T) {
+func TestPRStep_CreateSimpleEnumeration(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 
@@ -1269,7 +1210,7 @@ func TestPRStep_CreateCapsBodyAfterPrependedIntent(t *testing.T) {
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
 			payload, err := json.Marshal(prContent{
 				Title: "fix: keep generated pr bodies postable",
-				Body:  "## What Changed\n\n- essential summary survives",
+				Body:  "## Changes\n\n- essential summary survives",
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1279,25 +1220,6 @@ func TestPRStep_CreateCapsBodyAfterPrependedIntent(t *testing.T) {
 	}
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
-	sctx.UserIntent = "Keep PR creation postable.\n" + strings.Repeat("intent context line stays visible\n", 900)
-
-	reviewStep, err := sctx.DB.InsertStepResult(sctx.Run.ID, types.StepReview)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sctx.DB.UpdateStepStatus(reviewStep.ID, types.StepStatusCompleted); err != nil {
-		t.Fatal(err)
-	}
-	for i := 1; i <= 140; i++ {
-		findings := fmt.Sprintf(`{"findings":[{"id":"review-%03d","severity":"warning","file":"internal/pipeline/steps/pr.go","line":%d,"description":"review round %03d %s"}],"summary":"1 warning"}`, i, i, i, strings.Repeat("x", 600))
-		trigger := "auto_fix"
-		if i == 1 {
-			trigger = "initial"
-		}
-		if _, err := sctx.DB.InsertStepRound(reviewStep.ID, i, trigger, &findings, nil, 100); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	if _, err := (&PRStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
@@ -1305,60 +1227,34 @@ func TestPRStep_CreateCapsBodyAfterPrependedIntent(t *testing.T) {
 
 	body := readFakeGHBodyArg(t, logFile)
 	assertGitHubBodyLimitForTest(t, body)
-	for _, want := range []string{
-		"## Intent",
-		"Keep PR creation postable.",
-		"intent context line stays visible",
-		"essential summary survives",
-		"earlier update rounds omitted",
-		"review round 140",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("expected final PR body to contain %q", want)
-		}
+	// PR body should only contain Changes section
+	if !strings.Contains(body, "## Changes") || !strings.Contains(body, "essential summary survives") {
+		t.Fatalf("expected final PR body to contain ## Changes section, got:\n%s", body)
 	}
-	if strings.Contains(body, "review round 001") {
-		t.Fatal("expected oldest pipeline update to be omitted")
+	// No other sections should be present
+	for _, unwanted := range []string{"## Intent", "## Risk Assessment", "## Testing", "## Pipeline"} {
+		if strings.Contains(body, unwanted) {
+			t.Fatalf("PR body should not contain %q section:\n%s", unwanted, body)
+		}
 	}
 }
 
-func TestFallbackPRContentCapsBodyAfterPrependedIntent(t *testing.T) {
+func TestFallbackPRContent_BuildsSimpleEnumeration(t *testing.T) {
 	t.Parallel()
-	sctx := newTestContext(t, &mockAgent{name: "test"}, t.TempDir(), "", "", config.Commands{})
-	sctx.UserIntent = "Fallback intent survives.\n" + strings.Repeat("fallback intent context line\n", 900)
 
-	rounds := make([]string, 0, 140)
-	for i := 1; i <= 140; i++ {
-		rounds = append(rounds, fmt.Sprintf("review round %03d - %s", i, strings.Repeat("x", 700)))
-	}
+	content := fallbackPRContent("feature", "abc123 add feature\ndef456 second commit", 0)
 
-	content := fallbackPRContent(
-		sctx,
-		"feature",
-		"abc123 add feature",
-		"✅ Low: generated PR body length guard only",
-		"## Testing\n\n- go test ./internal/pipeline/steps",
-		pipelineMarkdownForTest(rounds...),
-		0,
-	)
-
-	assertGitHubBodyLimitForTest(t, content.Body)
-	for _, want := range []string{
-		"## Intent",
-		"Fallback intent survives.",
-		"## What Changed",
-		"add feature",
-		"## Risk Assessment",
-		"## Testing",
-		"earlier update rounds omitted",
-		"review round 140",
-	} {
+	// Should have Changes section with commit enumeration
+	for _, want := range []string{"## Changes", "add feature", "second commit"} {
 		if !strings.Contains(content.Body, want) {
-			t.Fatalf("expected fallback PR body to contain %q", want)
+			t.Fatalf("expected fallback PR body to contain %q, got:\n%s", want, content.Body)
 		}
 	}
-	if strings.Contains(content.Body, "review round 001") {
-		t.Fatal("expected oldest pipeline update to be omitted")
+	// No other sections should be present
+	for _, unwanted := range []string{"## Intent", "## Risk Assessment", "## Testing", "## Pipeline"} {
+		if strings.Contains(content.Body, unwanted) {
+			t.Fatalf("body should not contain %q section:\n%s", unwanted, content.Body)
+		}
 	}
 }
 
@@ -1425,7 +1321,7 @@ func TestPRStep_PrependsIntentSectionWhenIntentSet(t *testing.T) {
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			payload := json.RawMessage(`{"title":"feat: add bar","body":"## What Changed\n\n- add Bar()"}`)
+			payload := json.RawMessage(`{"title":"feat: add bar","body":"## Changes\n\n- add Bar()"}`)
 			return &agent.Result{Output: payload}, nil
 		},
 	}
@@ -1444,19 +1340,12 @@ func TestPRStep_PrependsIntentSectionWhenIntentSet(t *testing.T) {
 	}
 	ghLog := string(logData)
 
-	intentIdx := strings.Index(ghLog, "## Intent")
-	whatChangedIdx := strings.Index(ghLog, "## What Changed")
-	if intentIdx < 0 {
-		t.Fatalf("expected ## Intent section in PR body, got:\n%s", ghLog)
+	// With simplified PR body, Intent section should NOT be present
+	if strings.Contains(ghLog, "## Intent") {
+		t.Fatalf("expected no ## Intent section in simplified PR body, got:\n%s", ghLog)
 	}
-	if whatChangedIdx < 0 {
-		t.Fatalf("expected ## What Changed section in PR body, got:\n%s", ghLog)
-	}
-	if intentIdx > whatChangedIdx {
-		t.Fatalf("expected ## Intent before ## What Changed, got:\n%s", ghLog)
-	}
-	if !strings.Contains(ghLog, "user wanted to add a Bar() helper for foo callers") {
-		t.Fatalf("expected intent text in PR body, got:\n%s", ghLog)
+	if !strings.Contains(ghLog, "## Changes") {
+		t.Fatalf("expected ## Changes section in PR body, got:\n%s", ghLog)
 	}
 }
 
@@ -1469,7 +1358,7 @@ func TestPRStep_OmitsIntentSectionWhenIntentEmpty(t *testing.T) {
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			payload := json.RawMessage(`{"title":"feat: add bar","body":"## What Changed\n\n- add Bar()"}`)
+			payload := json.RawMessage(`{"title":"feat: add bar","body":"## Changes\n\n- add Bar()"}`)
 			return &agent.Result{Output: payload}, nil
 		},
 	}
@@ -1502,7 +1391,7 @@ func TestPRStep_StripsAgentEmittedIntentBeforePrepend(t *testing.T) {
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			payload := json.RawMessage(`{"title":"feat: add bar","body":"## Intent\n\n- agent paraphrase\n\n## What Changed\n\n- add Bar()"}`)
+			payload := json.RawMessage(`{"title":"feat: add bar","body":"## Intent\n\n- agent paraphrase\n\n## Changes\n\n- add Bar()"}`)
 			return &agent.Result{Output: payload}, nil
 		},
 	}
@@ -1521,14 +1410,17 @@ func TestPRStep_StripsAgentEmittedIntentBeforePrepend(t *testing.T) {
 	}
 	ghLog := string(logData)
 
-	if strings.Count(ghLog, "## Intent") != 1 {
-		t.Fatalf("expected exactly one ## Intent section, got:\n%s", ghLog)
+	// With simplified PR body, Intent section should NOT be present at all
+	if strings.Contains(ghLog, "## Intent") {
+		t.Fatalf("expected no ## Intent section in simplified PR body, got:\n%s", ghLog)
 	}
+	// Agent-emitted Intent body should have been stripped
 	if strings.Contains(ghLog, "agent paraphrase") {
 		t.Fatalf("expected agent-emitted Intent body to be stripped, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "real user intent string") {
-		t.Fatalf("expected deterministic intent text, got:\n%s", ghLog)
+	// User intent should NOT be in the PR body anymore
+	if strings.Contains(ghLog, "real user intent string") {
+		t.Fatalf("expected user intent not to be in PR body with simplified format, got:\n%s", ghLog)
 	}
 }
 
@@ -1543,7 +1435,7 @@ func TestPRStep_PromptUsesWhatChanged(t *testing.T) {
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
 			capturedPrompt = opts.Prompt
-			payload := json.RawMessage(`{"title":"feat: add bar","body":"## What Changed\n\n- add Bar()"}`)
+			payload := json.RawMessage(`{"title":"feat: add bar","body":"## Changes\n\n- add Bar()"}`)
 			return &agent.Result{Output: payload}, nil
 		},
 	}
@@ -1555,8 +1447,8 @@ func TestPRStep_PromptUsesWhatChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !strings.Contains(capturedPrompt, "## What Changed") {
-		t.Errorf("expected prompt to instruct agent to write ## What Changed, got:\n%s", capturedPrompt)
+	if !strings.Contains(capturedPrompt, "## Changes") {
+		t.Errorf("expected prompt to instruct agent to write ## Changes, got:\n%s", capturedPrompt)
 	}
 }
 
@@ -1587,23 +1479,19 @@ func TestPRStep_FallbackUsesWhatChangedAndIntent(t *testing.T) {
 	}
 	ghLog := string(logData)
 
-	if !strings.Contains(ghLog, "## What Changed") {
-		t.Fatalf("expected fallback PR body to use ## What Changed heading, got:\n%s", ghLog)
+	if !strings.Contains(ghLog, "## Changes") {
+		t.Fatalf("expected fallback PR body to use ## Changes heading, got:\n%s", ghLog)
 	}
 	if strings.Contains(ghLog, "## Summary") {
 		t.Fatalf("expected fallback PR body to no longer use ## Summary heading, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "## Intent") {
-		t.Fatalf("expected fallback PR body to include ## Intent section, got:\n%s", ghLog)
+	// With simplified PR body, Intent section should NOT be present
+	if strings.Contains(ghLog, "## Intent") {
+		t.Fatalf("expected no ## Intent section in simplified PR body, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "fallback intent text") {
-		t.Fatalf("expected fallback PR body to include intent text, got:\n%s", ghLog)
-	}
-
-	intentIdx := strings.Index(ghLog, "## Intent")
-	whatChangedIdx := strings.Index(ghLog, "## What Changed")
-	if intentIdx > whatChangedIdx {
-		t.Fatalf("expected ## Intent before ## What Changed in fallback, got:\n%s", ghLog)
+	// User intent should NOT be in the PR body
+	if strings.Contains(ghLog, "fallback intent text") {
+		t.Fatalf("expected user intent not to be in PR body with simplified format, got:\n%s", ghLog)
 	}
 }
 
@@ -1636,8 +1524,8 @@ func TestPRStep_GitLabCreatesNewMR(t *testing.T) {
 	if !strings.Contains(ghLog, "mr create") {
 		t.Fatalf("expected glab mr create to be called, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "--title feat: improve gitlab flow") {
-		t.Fatalf("expected generated title in glab call, got:\n%s", ghLog)
+	if !strings.Contains(ghLog, "--title Improve gitlab flow") {
+		t.Fatalf("expected generated title with prefix stripped, got:\n%s", ghLog)
 	}
 }
 
@@ -1764,12 +1652,9 @@ func TestPRStep_AgentNonConventionalTitleFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	ghLog := string(logData)
-	// The title should be prefixed with a release-triggering type, not the raw agent output.
-	if strings.Contains(ghLog, "--title Improve pipeline header UX --") {
-		t.Fatal("non-conventional agent title should have been rejected")
-	}
-	if !strings.Contains(ghLog, "fix: Improve pipeline header UX") {
-		t.Fatal("expected user-facing agent title to be prefixed with fix:, got: " + ghLog)
+	// The title should be accepted as-is (non-conventional titles are now valid)
+	if !strings.Contains(ghLog, "--title Improve pipeline header UX --") {
+		t.Fatal("expected agent title to be preserved, got: " + ghLog)
 	}
 	// The agent's body should be preserved, not replaced with fallback
 	if !strings.Contains(ghLog, "## Summary") {
@@ -1784,6 +1669,7 @@ func TestPRStep_AgentScopedBreakingTitlePassesThrough(t *testing.T) {
 	env, logFile := fakeGH(t, "")
 
 	const title = "feat(api)!: require auth token"
+	const expectedTitle = "Require auth token" // prefix stripped and capitalized
 	ag := &mockAgent{
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
@@ -1804,11 +1690,8 @@ func TestPRStep_AgentScopedBreakingTitlePassesThrough(t *testing.T) {
 		t.Fatal(err)
 	}
 	ghLog := string(logData)
-	if !strings.Contains(ghLog, "--title "+title+" --body") {
-		t.Fatalf("expected scoped conventional breaking-change title to pass through unchanged, got:\n%s", ghLog)
-	}
-	if strings.Contains(ghLog, "--title chore: "+title+" --body") {
-		t.Fatalf("expected scoped conventional breaking-change title to avoid fallback prefix, got:\n%s", ghLog)
+	if !strings.Contains(ghLog, "--title "+expectedTitle+" --") {
+		t.Fatalf("expected conventional prefix to be stripped and capitalized, got:\n%s", ghLog)
 	}
 }
 
@@ -1838,44 +1721,15 @@ func TestPRStep_AgentConventionalNonReleaseTitlePassesThrough(t *testing.T) {
 		t.Fatal(err)
 	}
 	ghLog := string(logData)
-	if !strings.Contains(ghLog, "--title refactor(cli): improve CLI output --body") {
-		t.Fatalf("expected conventional agent PR title to pass through unchanged, got:\n%s", ghLog)
+	// Conventional prefixes should be stripped and first letter capitalized
+	if !strings.Contains(ghLog, "--title Improve CLI output --") {
+		t.Fatalf("expected conventional prefix to be stripped and capitalized, got:\n%s", ghLog)
 	}
 }
 
-func TestPRStep_PromptRequiresReleaseTypesForProductImpact(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-
-	ag := &mockAgent{
-		name: "test",
-		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
-			payload := json.RawMessage(`{"title":"fix: improve CLI output","body":"## What Changed\n\n- improve output"}`)
-			return &agent.Result{Output: payload}, nil
-		},
-	}
-	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
-
-	step := &PRStep{}
-	if _, err := step.buildPRContent(sctx, "feature", baseSHA, 0); err != nil {
-		t.Fatal(err)
-	}
-	if len(ag.calls) != 1 {
-		t.Fatalf("agent calls = %d, want 1", len(ag.calls))
-	}
-	prompt := ag.calls[0].Prompt
-	if !strings.Contains(prompt, "user-facing product impact") {
-		t.Fatalf("prompt should mention user-facing product impact rule, got:\n%s", prompt)
-	}
-	if !strings.Contains(prompt, "must use feat or fix") {
-		t.Fatalf("prompt should require feat or fix for product impact, got:\n%s", prompt)
-	}
-}
-
-// TestPRStep_PromptGuidesScopeToRealModule verifies the PR prompt instructs
-// the agent to pick a scope that is a real, primary, not-too-granular
-// module/package name in the codebase.
-func TestPRStep_PromptGuidesScopeToRealModule(t *testing.T) {
+// TestPRStep_PromptRequiresNoScope verifies the PR prompt instructs
+// the agent to NOT use scope parentheses.
+func TestPRStep_PromptRequiresNoScope(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 
@@ -1886,7 +1740,7 @@ func TestPRStep_PromptGuidesScopeToRealModule(t *testing.T) {
 		name: "test",
 		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
 			capturedPrompt = opts.Prompt
-			payload := json.RawMessage(`{"title":"fix(daemon): tidy logs","body":"## Summary\n\n- tidy"}`)
+			payload := json.RawMessage(`{"title":"Tidy logs","body":"## Changes\n\n- tidy logs"}`)
 			return &agent.Result{Output: payload}, nil
 		},
 	}
@@ -1898,16 +1752,7 @@ func TestPRStep_PromptGuidesScopeToRealModule(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !strings.Contains(capturedPrompt, "real package/module name that exists in the codebase") {
-		t.Errorf("expected PR prompt to require scope be a real package/module name in the codebase, got:\n%s", capturedPrompt)
-	}
-	if !strings.Contains(capturedPrompt, "primary module affected") {
-		t.Errorf("expected PR prompt to require scope be the primary module affected, got:\n%s", capturedPrompt)
-	}
-	if !strings.Contains(capturedPrompt, "not too granular") {
-		t.Errorf("expected PR prompt to warn scope should not be too granular, got:\n%s", capturedPrompt)
-	}
-	if !strings.Contains(capturedPrompt, "fewer than 10 distinct") {
-		t.Errorf("expected PR prompt to convey typical module count heuristic, got:\n%s", capturedPrompt)
+	if !strings.Contains(capturedPrompt, "NO scope parentheses") {
+		t.Errorf("expected PR prompt to forbid scope parentheses, got:\n%s", capturedPrompt)
 	}
 }
